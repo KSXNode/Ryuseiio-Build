@@ -1,0 +1,248 @@
+name: Ryuseiio Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if the private repo commit was already published
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '*/15 * * * *'
+
+concurrency:
+  group: ryuseiio-release-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and publish to R2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_MAXSIZE: "2G"
+      CCACHE_HARDLINK: "true"
+      GRADLE_OPTS: "-Dorg.gradle.daemon=false"
+      CLOUDFLARE_ACCOUNT_ID: 063ec76ef86c5972577e02cdb071b883
+      R2_BUCKET: ryuseiio-releases
+      R2_PUBLIC_URL: https://pub-16c73c56623b433f9030aeeb90d677b7.r2.dev
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v7
+        with:
+          repository: KSXNode/Nagram
+          ref: main
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          submodules: recursive
+
+      - name: Check source revision
+        id: source
+        run: |
+          COMMIT=$(git rev-parse HEAD)
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "Source commit: $COMMIT"
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.force }}" != "true" ]; then
+            LATEST=$(curl -fsSL "${R2_PUBLIC_URL}/latest.json?t=$(date +%s)" || true)
+            PREV=$(printf '%s' "$LATEST" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("commit",""))' 2>/dev/null || true)
+            if [ -n "$PREV" ] && [ "$PREV" = "$COMMIT" ]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Already published commit $COMMIT, skipping build."
+            else
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free disk space
+        if: steps.source.outputs.skip != 'true'
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android/sdk/ndk \
+            /usr/local/lib/android/sdk/emulator \
+            /usr/local/lib/android/sdk/system-images \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /opt/google/chrome
+          sudo apt-get clean
+          df -h /
+
+      - name: Set up JDK 17
+        if: steps.source.outputs.skip != 'true'
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK Tools
+        if: steps.source.outputs.skip != 'true'
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Set up ccache
+        if: steps.source.outputs.skip != 'true'
+        uses: hendrikmuhs/ccache-action@v1
+        with:
+          append-timestamp: false
+          key: native-ryuseiio-release
+          max-size: 2G
+
+      - name: Install NDK
+        if: steps.source.outputs.skip != 'true'
+        run: |
+          echo "y" | sdkmanager --install "ndk;27.2.12479018" "build-tools;36.0.0" "platforms;android-36" "cmake;3.22.1" --sdk_root=${ANDROID_SDK_ROOT} &> /dev/null
+          echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          echo "ndk.dir=${ANDROID_HOME}/ndk/27.2.12479018" >> local.properties
+
+      - name: Configure Gradle
+        if: steps.source.outputs.skip != 'true'
+        env:
+          TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          TELEGRAM_APP_HASH: ${{ secrets.TELEGRAM_APP_HASH }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("TMessagesProj/jni/jni.c")
+          source = path.read_text()
+          if "verifySign(env)" in source:
+              lines = source.splitlines(keepends=True)
+              out = []
+              skip = 0
+              for line in lines:
+                  if skip:
+                      skip -= 1
+                      continue
+                  if "verifySign(env)" in line:
+                      skip = 2
+                      continue
+                  out.append(line)
+              path.write_text("".join(out))
+              print("Removed native signature check")
+          PY
+
+          if [ ! -f TMessagesProj/release.keystore ]; then
+            echo "::error::TMessagesProj/release.keystore is missing from private repo"
+            exit 1
+          fi
+          echo "Using committed release keystore"
+          {
+            echo "KEYSTORE_PASS=nagramci"
+            echo "ALIAS_NAME=nagramci"
+            echo "ALIAS_PASS=nagramci"
+            [ -n "$TELEGRAM_APP_ID" ] && echo "TELEGRAM_APP_ID=$TELEGRAM_APP_ID"
+            [ -n "$TELEGRAM_APP_HASH" ] && echo "TELEGRAM_APP_HASH=$TELEGRAM_APP_HASH"
+          } >> local.properties
+
+          sed -i "s/2000000000000/$(date +%s%N | cut -c1-13)/g" gradle.properties
+          sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g/' gradle.properties
+
+          # Avoid R8 and lint on the small hosted runner.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("TMessagesProj/build.gradle")
+          source = path.read_text()
+          source = source.replace("minifyEnabled true", "minifyEnabled false")
+          source = source.replace("shrinkResources true", "shrinkResources false")
+          source = source.replace("universalApk false", "universalApk true")
+          source = source.replace("lintOptions {", "lintOptions {\n        checkReleaseBuilds false\n        abortOnError false", 1)
+          path.write_text(source)
+          PY
+
+      - name: Setup Gradle
+        if: steps.source.outputs.skip != 'true'
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+
+      - name: Release Build
+        if: steps.source.outputs.skip != 'true'
+        run: |
+          export RYUSEIIO_RELEASE_RUN=$(( ${{ github.run_number }} + 100 ))
+          df -h /
+          ./gradlew TMessagesProj:assembleRelease --no-build-cache --no-configuration-cache --no-daemon --stacktrace
+
+      - name: Publish to Cloudflare R2
+        if: steps.source.outputs.skip != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          RUN_NUMBER=$(( ${{ github.run_number }} + 100 ))
+          APK=$(find TMessagesProj/build/outputs/apk -name '*arm64-v8a*.apk' | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "::error::No arm64-v8a APK was built"
+            exit 1
+          fi
+          APK_DIR=$(dirname "$APK")
+          NAME=$(basename "$APK" .apk)
+          VERSION=$(printf '%s' "$NAME" | sed -E 's/^[^-]+-(v[^()]+)\(([^)]+)\).*/\1-\2/')
+          case "$VERSION" in
+            v*) TAG="${VERSION}-r${RUN_NUMBER}" ;;
+            *) TAG="v${VERSION}-r${RUN_NUMBER}" ;;
+          esac
+          echo "TAG=$TAG"
+          echo "COMMIT=$COMMIT"
+
+          npm install --global wrangler@4.97.0
+
+          for ABI in arm64-v8a armeabi-v7a universal; do
+            SRC=$(find "$APK_DIR" -maxdepth 1 -name "*-${ABI}.apk" | head -n 1)
+            if [ -z "$SRC" ]; then
+              echo "::error::Missing ${ABI} APK"
+              exit 1
+            fi
+            wrangler r2 object put "${R2_BUCKET}/apk/${TAG}/${ABI}.apk" \
+              --file "$SRC" \
+              --remote \
+              --content-type application/vnd.android.package-archive \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+
+          TAG="$TAG" APK_DIR="$APK_DIR" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          body = tag[1:] if tag.startswith("v") else tag
+          version_part, run_part = body.rsplit("-r", 1)
+          version_name, version_code = version_part.rsplit("-", 1)
+          base = os.environ["R2_PUBLIC_URL"].rstrip("/")
+          apk_dir = Path(os.environ["APK_DIR"])
+          assets = []
+          for abi in ("arm64-v8a", "armeabi-v7a", "universal"):
+              files = sorted(apk_dir.glob(f"*-{abi}.apk"))
+              if not files:
+                  raise SystemExit(f"missing APK for {abi}")
+              apk = files[0]
+              assets.append({
+                  "name": f"Ryuseiio-{version_name}-{version_code}-{abi}.apk",
+                  "url": f"{base}/apk/{tag}/{abi}.apk",
+                  "size": apk.stat().st_size,
+              })
+          manifest = {
+              "tag": tag,
+              "versionName": version_name,
+              "versionCode": int(version_code),
+              "runNumber": int(run_part),
+              "commit": os.environ["COMMIT"],
+              "notes": f"Ryuseiio {version_name} (r{run_part})",
+              "assets": assets,
+          }
+          Path("latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+          wrangler r2 object put "${R2_BUCKET}/latest.json" \
+            --file latest.json \
+            --remote \
+            --content-type application/json \
+            --cache-control "no-store, max-age=0"
